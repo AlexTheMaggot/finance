@@ -1,7 +1,0 @@
-*.sqlite3*
-__pycache__/
-.venv/
-node_modules/
-dist/
-
-.DS_Store
