@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
 
@@ -8,7 +8,67 @@ if (import.meta.env.PROD && 'serviceWorker' in navigator) {
   });
 }
 
-function App() {
+const authHeader = { 'X-Finance-Request': '1' };
+
+const signInErrors = {
+  401: 'Неверный логин или пароль.',
+  429: 'Слишком много попыток. Попробуйте позже.',
+  503: 'Вход пока недоступен.',
+};
+
+function LoginForm({ offline, onSignedIn }) {
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState('');
+
+  async function signIn(event) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    setError('');
+    setSubmitting(true);
+
+    try {
+      const response = await fetch('/api/auth/login', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { ...authHeader, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: form.get('username'),
+          password: form.get('password'),
+        }),
+      });
+      if (!response.ok) {
+        setError(signInErrors[response.status] ?? 'Не удалось войти. Попробуйте ещё раз.');
+        return;
+      }
+
+      const { username } = await response.json();
+      onSignedIn(username);
+    } catch {
+      setError('Не удалось связаться с сервером. Попробуйте ещё раз.');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <form className="auth-form" method="post" onSubmit={signIn}>
+      <label>
+        Логин
+        <input name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} required />
+      </label>
+      <label>
+        Пароль
+        <input type="password" name="password" autoComplete="current-password" required />
+      </label>
+      <button type="submit" disabled={offline || submitting}>
+        {submitting ? 'Вхожу…' : 'Войти'}
+      </button>
+      {error && <p className="auth-error" role="alert">{error}</p>}
+    </form>
+  );
+}
+
+function ConnectionStatus() {
   const [status, setStatus] = useState('Проверяю подключение…');
 
   useEffect(() => {
@@ -57,12 +117,119 @@ function App() {
     };
   }, []);
 
+  return <p role="status">{status}</p>;
+}
+
+function Dashboard({ username, onSignedOut }) {
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState('');
+
+  async function signOut() {
+    setError('');
+    setSubmitting(true);
+    try {
+      const response = await fetch('/api/auth/logout', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: authHeader,
+      });
+      if (!response.ok) throw new Error('Logout failed');
+      onSignedOut();
+    } catch {
+      setError('Не удалось выйти. Попробуйте ещё раз.');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <>
+      <p>Вы вошли как {username}.</p>
+      <p>Стартовая версия приложения.</p>
+      <ConnectionStatus />
+      <button className="sign-out" type="button" onClick={signOut} disabled={submitting}>
+        {submitting ? 'Выхожу…' : 'Выйти'}
+      </button>
+      {error && <p className="auth-error" role="alert">{error}</p>}
+    </>
+  );
+}
+
+function App() {
+  const [session, setSession] = useState({ checking: true });
+  const pendingCheck = useRef(null);
+
+  useEffect(() => {
+    let retryTimer;
+
+    async function checkSession() {
+      window.clearTimeout(retryTimer);
+      pendingCheck.current?.abort();
+      if (!navigator.onLine) {
+        setSession({ offline: true, message: 'Нет подключения к интернету' });
+        return;
+      }
+
+      const controller = new AbortController();
+      pendingCheck.current = controller;
+      const { signal } = controller;
+
+      try {
+        const response = await fetch('/api/auth/session', { signal, cache: 'no-store' });
+        if (signal.aborted) return;
+        if (response.status === 401) {
+          setSession({});
+        } else if (response.ok) {
+          const { username } = await response.json();
+          if (!signal.aborted) setSession({ username });
+        } else {
+          setSession({ message: 'Вход пока недоступен.' });
+        }
+      } catch (error) {
+        if (signal.aborted) return;
+        setSession({ offline: true, message: 'Нет связи с сервером' });
+        if (error instanceof TypeError) {
+          retryTimer = window.setTimeout(checkSession, 5000);
+        }
+      }
+    }
+
+    function checkOnPageRestore(event) {
+      if (!event.persisted) return;
+      setSession({ checking: true });
+      checkSession();
+    }
+
+    checkSession();
+    window.addEventListener('online', checkSession);
+    window.addEventListener('offline', checkSession);
+    window.addEventListener('pageshow', checkOnPageRestore);
+    return () => {
+      window.clearTimeout(retryTimer);
+      pendingCheck.current?.abort();
+      window.removeEventListener('online', checkSession);
+      window.removeEventListener('offline', checkSession);
+      window.removeEventListener('pageshow', checkOnPageRestore);
+    };
+  }, []);
+
+  function updateSession(username) {
+    pendingCheck.current?.abort();
+    setSession({ username });
+  }
+
   return (
     <main>
       <small>ЛИЧНЫЕ ФИНАНСЫ</small>
       <h1>Finance</h1>
-      <p>Стартовая версия приложения.</p>
-      <p role="status">{status}</p>
+      {session.checking && <p role="status">Проверяю сеанс…</p>}
+      {session.username && <Dashboard username={session.username} onSignedOut={updateSession} />}
+      {!session.checking && !session.username && (
+        <>
+          {session.message && <p role="status">{session.message}</p>}
+          <LoginForm offline={session.offline} onSignedIn={updateSession} />
+        </>
+      )}
     </main>
   );
 }

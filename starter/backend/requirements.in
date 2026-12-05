@@ -1,3 +1,5 @@
 fastapi
+pwdlib[argon2]
+PyJWT
 SQLAlchemy
 uvicorn

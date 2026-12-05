@@ -26,7 +26,7 @@ jobs:
           cache-dependency-path: starter/frontend/package-lock.json
       - run: npm ci && npm run build
         working-directory: starter/frontend
-      - name: Test FastAPI and prepare offline SQLite backend
+      - name: Test FastAPI and JWT login, then package the backend
         shell: bash
         run: |
           set -euo pipefail
@@ -34,14 +34,59 @@ jobs:
           cp -R starter/frontend/dist "$RUNNER_TEMP/finance-build/web"
           cp starter/backend/main.py "$RUNNER_TEMP/finance-build/backend/"
           python3 -m venv "$RUNNER_TEMP/finance-test"
+          python="$RUNNER_TEMP/finance-test/bin/python"
           pip="$RUNNER_TEMP/finance-test/bin/pip"
           "$pip" install --only-binary=:all: -r starter/backend/requirements.in
           "$pip" freeze > "$RUNNER_TEMP/finance-build/backend/requirements.txt"
           "$pip" download --only-binary=:all: -r "$RUNNER_TEMP/finance-build/backend/requirements.txt" -d "$RUNNER_TEMP/finance-build/wheels"
-          FINANCE_DB_PATH="$RUNNER_TEMP/test.sqlite3" "$RUNNER_TEMP/finance-test/bin/python" -m uvicorn main:app --app-dir starter/backend --host 127.0.0.1 --port 8000 &
+          ci_password=$("$python" -c 'from secrets import token_urlsafe; print(token_urlsafe(32))')
+          export FINANCE_AUTH_USERNAME=finance-ci
+          export FINANCE_AUTH_COOKIE_SECURE=0
+          FINANCE_AUTH_JWT_SECRET=$("$python" -c 'from secrets import token_urlsafe; print(token_urlsafe(32))')
+          FINANCE_AUTH_PASSWORD_HASH=$(FINANCE_CI_PASSWORD="$ci_password" "$python" -c 'import os; from pwdlib import PasswordHash; print(PasswordHash.recommended().hash(os.environ["FINANCE_CI_PASSWORD"]))')
+          export FINANCE_AUTH_JWT_SECRET FINANCE_AUTH_PASSWORD_HASH
+          FINANCE_DB_PATH="$RUNNER_TEMP/test.sqlite3" "$python" -m uvicorn main:app --app-dir starter/backend --host 127.0.0.1 --port 8000 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
-          curl --fail --silent --show-error --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/api/health | python3 -c 'import json,sys; x=json.load(sys.stdin); assert x["status"]=="ok" and x["database"]=="sqlite" and x["schema_version"]==1'
+          curl --fail --silent --show-error --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/api/health | "$python" -c 'import json,sys; x=json.load(sys.stdin); assert x["status"]=="ok" and x["database"]=="sqlite" and x["schema_version"]==2'
+          FINANCE_CI_PASSWORD="$ci_password" "$python" - <<'PY'
+          import json
+          import os
+          from http.client import HTTPConnection
+          from http.cookies import SimpleCookie
+
+          connection = HTTPConnection("127.0.0.1", 8000, timeout=5)
+
+          def request(method, path, headers=None, body=None):
+              connection.request(method, f"/api/auth/{path}", body=body, headers=headers or {})
+              response = connection.getresponse()
+              return response.status, response.headers, response.read()
+
+          username = os.environ["FINANCE_AUTH_USERNAME"]
+          password = os.environ["FINANCE_CI_PASSWORD"]
+          credentials = json.dumps({"username": username, "password": password})
+          bad_credentials = json.dumps({"username": username, "password": password + "-wrong"})
+          login_headers = {"Content-Type": "application/json", "X-Finance-Request": "1"}
+
+          assert request("GET", "session")[0] == 401
+          assert request("POST", "login", {"Content-Type": "application/json"}, credentials)[0] == 403
+          assert request("POST", "login", login_headers, bad_credentials)[0] == 401
+          status, headers, body = request("POST", "login", login_headers, credentials)
+          assert status == 200 and json.loads(body) == {"username": username}
+          cookie = SimpleCookie(headers["Set-Cookie"])
+          assert len(cookie) == 1
+          name, morsel = next(iter(cookie.items()))
+          assert morsel["httponly"] and len(morsel.value.split(".")) == 3
+
+          session_headers = {"Cookie": f"{name}={morsel.value}"}
+          status, _, body = request("GET", "session", session_headers)
+          assert status == 200 and json.loads(body) == {"username": username}
+          assert request("POST", "logout", session_headers)[0] == 403
+          assert request("POST", "logout", {**session_headers, "X-Finance-Request": "1"})[0] == 204
+          assert request("GET", "session", session_headers)[0] == 401
+          connection.close()
+          print("JWT login, session and logout passed")
+          PY
           printf '%s\n' "$GITHUB_SHA" > "$RUNNER_TEMP/finance-build/revision"
           tar -czf "$RUNNER_TEMP/finance-starter.tar.gz" -C "$RUNNER_TEMP/finance-build" web backend wheels revision
       - uses: actions/upload-artifact@v4
