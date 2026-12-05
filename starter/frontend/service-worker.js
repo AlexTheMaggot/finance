@@ -10,11 +10,20 @@ function setupServiceWorker(cacheName, files) {
     event.waitUntil(caches.open(cacheName).then((cache) => cache.addAll(requests)));
   });
 
+  self.addEventListener('message', (event) => {
+    if (event.data?.type === 'SKIP_WAITING') {
+      event.waitUntil(self.skipWaiting());
+    }
+  });
+
   self.addEventListener('activate', (event) => {
     event.waitUntil((async () => {
       const names = await caches.keys();
-      await Promise.all(names
-        .filter((name) => name.startsWith('finance-shell-') && name !== cacheName)
+      const currentIndex = names.indexOf(cacheName);
+      // Caches are listed in creation order, so a newer worker can still finish installing.
+      const olderCaches = currentIndex === -1 ? [] : names.slice(0, currentIndex);
+      await Promise.all(olderCaches
+        .filter((name) => name.startsWith('finance-shell-'))
         .map((name) => caches.delete(name)));
       await self.clients.claim();
     })());

@@ -1,12 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { AppUpdate } from './app-update.jsx';
 import './style.css';
-
-if (import.meta.env.PROD && 'serviceWorker' in navigator) {
-  navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch((error) => {
-    console.warn('Finance service worker registration failed', error);
-  });
-}
 
 const authHeader = { 'X-Finance-Request': '1' };
 
@@ -146,6 +141,7 @@ function Dashboard({ username, onSignedOut }) {
     <>
       <p>Вы вошли как {username}.</p>
       <p>Стартовая версия приложения.</p>
+      <AppUpdate />
       <ConnectionStatus />
       <button className="sign-out" type="button" onClick={signOut} disabled={submitting}>
         {submitting ? 'Выхожу…' : 'Выйти'}
