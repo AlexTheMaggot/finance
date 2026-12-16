@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { AppUpdate } from './app-update.jsx';
+import { Settings } from './settings.jsx';
 import { Wallets } from './wallets.jsx';
 import './style.css';
 
@@ -116,7 +117,16 @@ function ConnectionStatus() {
   return <p role="status">{status}</p>;
 }
 
-function Dashboard({ username, onSignedOut }) {
+function AppTitle() {
+  return (
+    <>
+      <small>ЛИЧНЫЕ ФИНАНСЫ</small>
+      <h1>Finance</h1>
+    </>
+  );
+}
+
+function Home({ username, onSignedOut }) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
@@ -140,6 +150,7 @@ function Dashboard({ username, onSignedOut }) {
 
   return (
     <>
+      <AppTitle />
       <p>Вы вошли как {username}.</p>
       <AppUpdate />
       <Wallets requestHeaders={authHeader} onSessionExpired={onSignedOut} />
@@ -148,12 +159,41 @@ function Dashboard({ username, onSignedOut }) {
         {submitting ? 'Выхожу…' : 'Выйти'}
       </button>
       {error && <p className="auth-error" role="alert">{error}</p>}
+    </>
+  );
+}
+
+function currentPage() {
+  const hash = window.location.hash.slice(1);
+  return ['settings', 'settings/wallets', 'settings/currencies'].includes(hash) ? hash : 'home';
+}
+
+function Dashboard({ username, onSignedOut }) {
+  const [page, setPage] = useState(currentPage);
+  const home = page === 'home';
+
+  useEffect(() => {
+    function navigate() {
+      setPage(currentPage());
+      window.scrollTo(0, 0);
+    }
+    window.addEventListener('hashchange', navigate);
+    return () => window.removeEventListener('hashchange', navigate);
+  }, []);
+
+  return (
+    <>
+      {home ? (
+        <Home username={username} onSignedOut={onSignedOut} />
+      ) : (
+        <Settings page={page} requestHeaders={authHeader} onSessionExpired={onSignedOut} />
+      )}
       <nav className="mobile-menu" aria-label="Меню приложения">
         <ul>
-          <li><span aria-current="page">Главная</span></li>
+          <li><a href="#home" aria-current={home ? 'page' : undefined}>Главная</a></li>
           <li><span>Доходы</span></li>
           <li><span>Расходы</span></li>
-          <li><span>Настройки</span></li>
+          <li><a href="#settings" aria-current={!home ? 'page' : undefined}>Настройки</a></li>
         </ul>
       </nav>
     </>
@@ -225,8 +265,7 @@ function App() {
 
   return (
     <main className={session.username ? 'dashboard' : undefined}>
-      <small>ЛИЧНЫЕ ФИНАНСЫ</small>
-      <h1>Finance</h1>
+      {!session.username && <AppTitle />}
       {session.checking && <p role="status">Проверяю сеанс…</p>}
       {session.username && <Dashboard username={session.username} onSignedOut={updateSession} />}
       {!session.checking && !session.username && (

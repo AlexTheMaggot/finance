@@ -26,7 +26,7 @@ jobs:
           cache-dependency-path: starter/frontend/package-lock.json
       - run: npm ci && npm run build
         working-directory: starter/frontend
-      - name: Test JWT login and wallet operations, then package the backend
+      - name: Test login, wallets and currencies, then package the backend
         shell: bash
         run: |
           set -euo pipefail
@@ -48,7 +48,7 @@ jobs:
           FINANCE_DB_PATH="$RUNNER_TEMP/test.sqlite3" "$python" -m uvicorn main:app --app-dir starter/backend --host 127.0.0.1 --port 8000 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
-          curl --fail --silent --show-error --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/api/health | "$python" -c 'import json,sys; x=json.load(sys.stdin); assert x["status"]=="ok" and x["database"]=="sqlite" and x["schema_version"]==3'
+          curl --fail --silent --show-error --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/api/health | "$python" -c 'import json,sys; x=json.load(sys.stdin); assert x["status"]=="ok" and x["database"]=="sqlite" and x["schema_version"]==4'
           FINANCE_CI_PASSWORD="$ci_password" "$python" - <<'PY'
           import json
           import os
@@ -113,11 +113,41 @@ jobs:
           status, _, body = request("GET", "wallets", session_headers)
           assert status == 200 and json.loads(body) == []
 
+          # Existing wallet forms register their codes for use in Settings.
+          assert request("GET", "currencies")[0] == 401
+          status, headers, body = request("GET", "currencies", session_headers)
+          assert status == 200 and headers["Cache-Control"] == "no-store"
+          assert [entry["code"] for entry in json.loads(body)] == ["USD", "EUR"]
+          currency_body = json.dumps({"code": " uzs ", "name": " Sum "})
+          assert request("POST", "currencies", json_headers, currency_body)[0] == 401
+          assert request("POST", "currencies", session_headers, currency_body)[0] == 403
+          assert request("POST", "currencies", wallet_headers, '{"code":"12"}')[0] == 422
+          status, _, body = request("POST", "currencies", wallet_headers, currency_body)
+          currency = json.loads(body)
+          assert status == 201 and currency == {"id": currency["id"], "code": "UZS", "name": "Sum"}
+          currency_path = f"currencies/{currency['id']}"
+          assert request("POST", "currencies", wallet_headers, currency_body)[0] == 409
+          selected = json.dumps({"name": "Cash", "currency": "UZS", "currency_id": currency["id"]})
+          status, _, body = request("POST", "wallets", wallet_headers, selected)
+          assert status == 201
+          cash_id = json.loads(body)["id"]
+          assert request("DELETE", currency_path, wallet_headers)[0] == 409
+          assert request("PUT", currency_path, wallet_headers, '{"code":"eur"}')[0] == 409
+          status, _, body = request("PUT", currency_path, wallet_headers, '{"code":"GBP","name":"Pound"}')
+          assert status == 200 and json.loads(body) == {"id": currency["id"], "code": "GBP", "name": "Pound"}
+          assert request("PUT", f"wallets/{cash_id}", wallet_headers, selected)[0] == 409
+          status, _, body = request("GET", "wallets", session_headers)
+          assert status == 200 and json.loads(body) == [{"id": cash_id, "name": "Cash", "currency": "GBP"}]
+          assert request("DELETE", f"wallets/{cash_id}", wallet_headers)[0] == 204
+          assert request("DELETE", currency_path, wallet_headers)[0] == 204
+          assert request("DELETE", currency_path, wallet_headers)[0] == 404
+          assert request("POST", "wallets", wallet_headers, selected)[0] == 409
+
           assert request("POST", "auth/logout", session_headers)[0] == 403
           assert request("POST", "auth/logout", {**session_headers, "X-Finance-Request": "1"})[0] == 204
           assert request("GET", "auth/session", session_headers)[0] == 401
           connection.close()
-          print("JWT login, wallet operations and logout passed")
+          print("JWT login, wallets, currencies and logout passed")
           PY
           printf '%s\n' "$GITHUB_SHA" > "$RUNNER_TEMP/finance-build/revision"
           tar -czf "$RUNNER_TEMP/finance-starter.tar.gz" -C "$RUNNER_TEMP/finance-build" web backend wheels revision
