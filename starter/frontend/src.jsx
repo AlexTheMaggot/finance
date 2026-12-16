@@ -148,6 +148,14 @@ function Dashboard({ username, onSignedOut }) {
         {submitting ? 'Выхожу…' : 'Выйти'}
       </button>
       {error && <p className="auth-error" role="alert">{error}</p>}
+      <nav className="mobile-menu" aria-label="Меню приложения">
+        <ul>
+          <li><span aria-current="page">Главная</span></li>
+          <li><span>Доходы</span></li>
+          <li><span>Расходы</span></li>
+          <li><span>Настройки</span></li>
+        </ul>
+      </nav>
     </>
   );
 }
@@ -216,7 +224,7 @@ function App() {
   }, []);
 
   return (
-    <main>
+    <main className={session.username ? 'dashboard' : undefined}>
       <small>ЛИЧНЫЕ ФИНАНСЫ</small>
       <h1>Finance</h1>
       {session.checking && <p role="status">Проверяю сеанс…</p>}
