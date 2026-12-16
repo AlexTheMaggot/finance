@@ -10,7 +10,8 @@
   margin-top: 2rem;
 }
 
-.auth-form label {
+.auth-form label,
+.wallet-form label {
   display: grid;
   gap: .4rem;
   color: #c6dbd0;
@@ -18,8 +19,10 @@
 }
 
 .auth-form input,
+.wallet-form input,
 .auth-form button,
 .app-update button,
+.wallets button,
 .sign-out {
   min-height: 44px;
   border: 1px solid #547569;
@@ -28,7 +31,8 @@
   font: inherit;
 }
 
-.auth-form input {
+.auth-form input,
+.wallet-form input {
   width: 100%;
   background: #101917;
   color: #f2faf5;
@@ -36,6 +40,7 @@
 
 .auth-form button,
 .app-update button,
+.wallets button,
 .sign-out {
   background: #91e4bd;
   color: #101917;
@@ -45,6 +50,7 @@
 
 .auth-form :focus-visible,
 .app-update button:focus-visible,
+.wallets :focus-visible,
 .sign-out:focus-visible {
   outline: 2px solid #91e4bd;
   outline-offset: 3px;
@@ -52,6 +58,7 @@
 
 .auth-form button:disabled,
 .app-update button:disabled,
+.wallets button:disabled,
 .sign-out:disabled {
   opacity: .65;
   cursor: default;
@@ -82,4 +89,96 @@
 
 .app-update [role=status] {
   margin: 0;
+}
+
+.wallets {
+  margin-top: 2rem;
+}
+
+.wallets-header,
+.wallet-summary,
+.wallet-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .55rem;
+}
+
+.wallets-header,
+.wallet-summary {
+  justify-content: space-between;
+}
+
+.wallets h2,
+.wallets h3,
+.wallet-confirm p {
+  margin: 0;
+}
+
+.wallets h2 {
+  font-size: 1.4rem;
+}
+
+.wallets [role=status] {
+  margin: .75rem 0 0;
+}
+
+.wallet-list {
+  display: grid;
+  gap: .75rem;
+  margin: .75rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.wallet-item,
+.wallet-form,
+.wallet-confirm,
+.wallets-load-error {
+  display: grid;
+  gap: .75rem;
+}
+
+.wallet-item,
+.wallets > .wallet-form {
+  border: 1px solid #365247;
+  border-radius: .65rem;
+  padding: .85rem;
+}
+
+.wallets > .wallet-form,
+.wallets-load-error {
+  margin-top: .75rem;
+}
+
+.wallets-load-error {
+  justify-items: start;
+}
+
+.wallet-name,
+.wallet-confirm p {
+  overflow-wrap: anywhere;
+}
+
+.wallet-name {
+  font-weight: 700;
+}
+
+.wallet-currency {
+  color: #91e4bd;
+}
+
+.wallet-confirm {
+  border-top: 1px solid #365247;
+  padding-top: .75rem;
+}
+
+.wallets .wallet-secondary {
+  background: transparent;
+  color: #f2faf5;
+}
+
+.wallets .wallet-danger {
+  background: #ffc3bc;
+  border-color: #ffc3bc;
 }

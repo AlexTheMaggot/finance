@@ -5,14 +5,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from secrets import token_urlsafe
 from time import time
+from typing import Annotated
 
 import jwt
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Path as PathParameter
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pwdlib import PasswordHash
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL
 
@@ -43,6 +45,25 @@ class AuthSettings:
 class LoginBody(BaseModel):
     username: str = Field(min_length=1, max_length=128)
     password: str = Field(min_length=1, max_length=256)
+
+
+class WalletDetails(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    name: str = Field(min_length=1, max_length=80, pattern=r"^[^\x00\r\n]+$")
+    currency: str = Field(pattern=r"^[A-Za-z]{3}$")
+
+    @field_validator("currency")
+    @classmethod
+    def uppercase_currency(cls, currency: str) -> str:
+        return currency.upper()
+
+
+class Wallet(WalletDetails):
+    id: int
+
+
+WalletId = Annotated[int, PathParameter(gt=0, le=2**63 - 1)]
 
 
 def load_auth_settings():
@@ -94,7 +115,16 @@ async def lifespan(app):
             )
         """))
         conn.execute(text("""
-            INSERT INTO app_metadata (id, schema_version) VALUES (1, 2)
+            CREATE TABLE IF NOT EXISTS wallets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner TEXT NOT NULL,
+                name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 80),
+                currency TEXT NOT NULL CHECK (currency GLOB '[A-Z][A-Z][A-Z]')
+            )
+        """))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS wallets_owner_id ON wallets (owner, id)"))
+        conn.execute(text("""
+            INSERT INTO app_metadata (id, schema_version) VALUES (1, 3)
             ON CONFLICT(id) DO UPDATE SET schema_version = max(schema_version, excluded.schema_version)
         """))
     try:
@@ -121,7 +151,10 @@ def auth_error(status, message, **headers):
 async def validation_error(request, error):
     if request.url.path == "/api/auth/login":
         return JSONResponse({"detail": "Invalid login request"}, status_code=422, headers=AUTH_HEADERS)
-    return await request_validation_exception_handler(request, error)
+    response = await request_validation_exception_handler(request, error)
+    if request.url.path == "/api/wallets" or request.url.path.startswith("/api/wallets/"):
+        response.headers.update(AUTH_HEADERS)
+    return response
 
 
 def require_browser_request(request: Request):
@@ -223,3 +256,53 @@ def logout(request: Request):
             conn.execute(text("DELETE FROM auth_sessions WHERE token_id = :token_id"), {"token_id": token_id})
     response.delete_cookie(settings.cookie_name, path="/", secure=settings.secure, httponly=True, samesite="strict")
     return response
+
+
+@app.get("/api/wallets", response_model=list[Wallet])
+def list_wallets(response: Response, username: str = Depends(authenticated_user)):
+    response.headers.update(AUTH_HEADERS)
+    with db.connect() as conn:
+        return conn.execute(text("""
+            SELECT id, name, currency FROM wallets WHERE owner = :owner ORDER BY id
+        """), {"owner": username}).mappings().all()
+
+
+@app.post(
+    "/api/wallets", response_model=Wallet, status_code=201,
+    dependencies=[Depends(require_browser_request)],
+)
+def create_wallet(body: WalletDetails, response: Response, username: str = Depends(authenticated_user)):
+    response.headers.update(AUTH_HEADERS)
+    with db.begin() as conn:
+        return conn.execute(text("""
+            INSERT INTO wallets (owner, name, currency) VALUES (:owner, :name, :currency)
+            RETURNING id, name, currency
+        """), {**body.model_dump(), "owner": username}).mappings().one()
+
+
+@app.put("/api/wallets/{wallet_id}", response_model=Wallet, dependencies=[Depends(require_browser_request)])
+def update_wallet(
+    wallet_id: WalletId, body: WalletDetails, response: Response, username: str = Depends(authenticated_user),
+):
+    response.headers.update(AUTH_HEADERS)
+    with db.begin() as conn:
+        result = conn.execute(text("""
+            UPDATE wallets SET name = :name, currency = :currency
+            WHERE id = :id AND owner = :owner
+            RETURNING id, name, currency
+        """), {**body.model_dump(), "id": wallet_id, "owner": username})
+        wallet = result.mappings().one_or_none()
+        if wallet is None:
+            raise HTTPException(status_code=404, detail="Wallet not found", headers=AUTH_HEADERS)
+        return wallet
+
+
+@app.delete("/api/wallets/{wallet_id}", status_code=204, dependencies=[Depends(require_browser_request)])
+def delete_wallet(wallet_id: WalletId, username: str = Depends(authenticated_user)):
+    with db.begin() as conn:
+        result = conn.execute(text("DELETE FROM wallets WHERE id = :id AND owner = :owner"), {
+            "id": wallet_id, "owner": username,
+        })
+        if result.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Wallet not found", headers=AUTH_HEADERS)
+    return Response(status_code=204, headers=AUTH_HEADERS)

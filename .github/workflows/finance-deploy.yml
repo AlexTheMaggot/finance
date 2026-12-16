@@ -26,7 +26,7 @@ jobs:
           cache-dependency-path: starter/frontend/package-lock.json
       - run: npm ci && npm run build
         working-directory: starter/frontend
-      - name: Test FastAPI and JWT login, then package the backend
+      - name: Test JWT login and wallet operations, then package the backend
         shell: bash
         run: |
           set -euo pipefail
@@ -48,7 +48,7 @@ jobs:
           FINANCE_DB_PATH="$RUNNER_TEMP/test.sqlite3" "$python" -m uvicorn main:app --app-dir starter/backend --host 127.0.0.1 --port 8000 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
-          curl --fail --silent --show-error --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/api/health | "$python" -c 'import json,sys; x=json.load(sys.stdin); assert x["status"]=="ok" and x["database"]=="sqlite" and x["schema_version"]==2'
+          curl --fail --silent --show-error --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/api/health | "$python" -c 'import json,sys; x=json.load(sys.stdin); assert x["status"]=="ok" and x["database"]=="sqlite" and x["schema_version"]==3'
           FINANCE_CI_PASSWORD="$ci_password" "$python" - <<'PY'
           import json
           import os
@@ -58,7 +58,7 @@ jobs:
           connection = HTTPConnection("127.0.0.1", 8000, timeout=5)
 
           def request(method, path, headers=None, body=None):
-              connection.request(method, f"/api/auth/{path}", body=body, headers=headers or {})
+              connection.request(method, f"/api/{path}", body=body, headers=headers or {})
               response = connection.getresponse()
               return response.status, response.headers, response.read()
 
@@ -66,12 +66,12 @@ jobs:
           password = os.environ["FINANCE_CI_PASSWORD"]
           credentials = json.dumps({"username": username, "password": password})
           bad_credentials = json.dumps({"username": username, "password": password + "-wrong"})
-          login_headers = {"Content-Type": "application/json", "X-Finance-Request": "1"}
+          json_headers = {"Content-Type": "application/json", "X-Finance-Request": "1"}
 
-          assert request("GET", "session")[0] == 401
-          assert request("POST", "login", {"Content-Type": "application/json"}, credentials)[0] == 403
-          assert request("POST", "login", login_headers, bad_credentials)[0] == 401
-          status, headers, body = request("POST", "login", login_headers, credentials)
+          assert request("GET", "auth/session")[0] == 401
+          assert request("POST", "auth/login", {"Content-Type": "application/json"}, credentials)[0] == 403
+          assert request("POST", "auth/login", json_headers, bad_credentials)[0] == 401
+          status, headers, body = request("POST", "auth/login", json_headers, credentials)
           assert status == 200 and json.loads(body) == {"username": username}
           cookie = SimpleCookie(headers["Set-Cookie"])
           assert len(cookie) == 1
@@ -79,13 +79,45 @@ jobs:
           assert morsel["httponly"] and len(morsel.value.split(".")) == 3
 
           session_headers = {"Cookie": f"{name}={morsel.value}"}
-          status, _, body = request("GET", "session", session_headers)
+          status, _, body = request("GET", "auth/session", session_headers)
           assert status == 200 and json.loads(body) == {"username": username}
-          assert request("POST", "logout", session_headers)[0] == 403
-          assert request("POST", "logout", {**session_headers, "X-Finance-Request": "1"})[0] == 204
-          assert request("GET", "session", session_headers)[0] == 401
+
+          wallet_headers = {**session_headers, **json_headers}
+          wallet_body = json.dumps({"name": "  Daily wallet  ", "currency": " usd "})
+          assert request("GET", "wallets")[0] == 401
+          assert request("POST", "wallets", json_headers, wallet_body)[0] == 401
+          status, _, body = request("GET", "wallets", session_headers)
+          assert status == 200 and json.loads(body) == []
+          status, _, body = request("POST", "wallets", wallet_headers, wallet_body)
+          assert status == 201
+          created = json.loads(body)
+          wallet_id = created["id"]
+          assert isinstance(wallet_id, int)
+          assert created == {"id": wallet_id, "name": "Daily wallet", "currency": "USD"}
+
+          wallet_path = f"wallets/{wallet_id}"
+          update = {"name": "Emergency fund", "currency": "EUR"}
+          update_body = json.dumps(update)
+          assert request("PUT", wallet_path, json_headers, update_body)[0] == 401
+          assert request("DELETE", wallet_path, json_headers)[0] == 401
+          invalid_currency = json.dumps({**update, "currency": "US1"})
+          assert request("PUT", wallet_path, wallet_headers, invalid_currency)[0] == 422
+          status, _, body = request("PUT", wallet_path, wallet_headers, update_body)
+          assert status == 200 and json.loads(body) == {"id": wallet_id, **update}
+          status, _, body = request("GET", "wallets", session_headers)
+          assert status == 200 and json.loads(body) == [{"id": wallet_id, **update}]
+          assert request("DELETE", wallet_path, session_headers)[0] == 403
+          assert request("DELETE", wallet_path, wallet_headers)[0] == 204
+          assert request("PUT", wallet_path, wallet_headers, update_body)[0] == 404
+          assert request("DELETE", wallet_path, wallet_headers)[0] == 404
+          status, _, body = request("GET", "wallets", session_headers)
+          assert status == 200 and json.loads(body) == []
+
+          assert request("POST", "auth/logout", session_headers)[0] == 403
+          assert request("POST", "auth/logout", {**session_headers, "X-Finance-Request": "1"})[0] == 204
+          assert request("GET", "auth/session", session_headers)[0] == 401
           connection.close()
-          print("JWT login, session and logout passed")
+          print("JWT login, wallet operations and logout passed")
           PY
           printf '%s\n' "$GITHUB_SHA" > "$RUNNER_TEMP/finance-build/revision"
           tar -czf "$RUNNER_TEMP/finance-starter.tar.gz" -C "$RUNNER_TEMP/finance-build" web backend wheels revision

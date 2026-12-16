@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { AppUpdate } from './app-update.jsx';
+import { Wallets } from './wallets.jsx';
 import './style.css';
 
 const authHeader = { 'X-Finance-Request': '1' };
@@ -140,8 +141,8 @@ function Dashboard({ username, onSignedOut }) {
   return (
     <>
       <p>Вы вошли как {username}.</p>
-      <p>Стартовая версия приложения.</p>
       <AppUpdate />
+      <Wallets requestHeaders={authHeader} onSessionExpired={onSignedOut} />
       <ConnectionStatus />
       <button className="sign-out" type="button" onClick={signOut} disabled={submitting}>
         {submitting ? 'Выхожу…' : 'Выйти'}
@@ -209,10 +210,10 @@ function App() {
     };
   }, []);
 
-  function updateSession(username) {
+  const updateSession = useCallback((username) => {
     pendingCheck.current?.abort();
     setSession({ username });
-  }
+  }, []);
 
   return (
     <main>
