@@ -90,7 +90,7 @@ export function EditableList({ resource, requestHeaders, onSessionExpired, child
     });
   }
 
-  async function submit(data) {
+  async function submit(data, onConflict) {
     if (activeMutation.current) return;
     const { item, type } = action;
     const method = { create: 'POST', edit: 'PUT', delete: 'DELETE' }[type];
@@ -114,7 +114,12 @@ export function EditableList({ resource, requestHeaders, onSessionExpired, child
         return;
       }
       if (response.status === 409) {
-        setError(type === 'delete' ? resource.inUse : resource.conflict);
+        if (onConflict) {
+          const { detail } = await response.json();
+          if (!signal.aborted) setError(onConflict(detail));
+        } else {
+          setError(type === 'delete' ? resource.inUse : resource.conflict);
+        }
         return;
       }
       if (item && response.status === 404) {

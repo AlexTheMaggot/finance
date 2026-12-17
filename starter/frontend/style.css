@@ -278,6 +278,17 @@
   font-weight: 600;
 }
 
+.catalog-summary {
+  display: grid;
+  gap: .25rem;
+  overflow-wrap: anywhere;
+}
+
+.catalog-category {
+  color: #91e4bd;
+  font-size: .9rem;
+}
+
 .wallet-form select {
   color-scheme: dark;
   text-overflow: ellipsis;

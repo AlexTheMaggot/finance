@@ -1,5 +1,5 @@
 import React from 'react';
-import { Catalog, expenseCategories, incomeSources } from './catalog.jsx';
+import { Catalog, expenseCategories, incomeSources, products, services } from './catalog.jsx';
 import { Currencies } from './currencies.jsx';
 import { Wallets } from './wallets.jsx';
 
@@ -44,6 +44,25 @@ const sections = {
       </>
     ),
     Page: (props) => <Catalog resource={incomeSources} {...props} />,
+  },
+  'settings/products': {
+    title: products.title,
+    icon: (
+      <>
+        <path d="M5 7h14l1.5 12a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" />
+        <path d="M9 10V6a3 3 0 0 1 6 0v4" />
+      </>
+    ),
+    Page: (props) => <Catalog resource={products} {...props} />,
+  },
+  'settings/services': {
+    title: services.title,
+    icon: (
+      <>
+        <path d="M21 8a6 6 0 0 1-8 5.7l-7 7a2.1 2.1 0 0 1-3-3l7-7A6 6 0 0 1 17 3l-4 4 4 4 4-4z" />
+      </>
+    ),
+    Page: (props) => <Catalog resource={services} {...props} />,
   },
 };
 

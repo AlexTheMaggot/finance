@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from secrets import token_urlsafe
+from sqlite3 import SQLITE_CONSTRAINT_FOREIGNKEY
 from time import time
 from typing import Annotated
 from unicodedata import normalize
@@ -16,8 +17,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pwdlib import PasswordHash
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import URL
+from sqlalchemy.exc import IntegrityError
 
 path = Path(os.environ.get("FINANCE_DB_PATH", "finance-starter.sqlite3"))
 db = create_engine(URL.create("sqlite", database=str(path)), connect_args={"timeout": 5})
@@ -30,6 +32,11 @@ LOGIN_WINDOW = 60
 LOGIN_LIMIT = 8
 CURRENCY_CODE_PATTERN = r"^[A-Za-z]{3}$"
 password_hash = PasswordHash.recommended()
+
+
+@event.listens_for(db, "connect")
+def enable_foreign_keys(connection, _):
+    connection.execute("PRAGMA foreign_keys = ON")
 
 
 @dataclass(frozen=True)
@@ -54,9 +61,25 @@ class NamedDetails(BaseModel):
 
     name: str = Field(min_length=1, max_length=80, pattern=r"^[^\x00\r\n]+$")
 
+    @property
+    def name_key(self):
+        # SQLite's built-in NOCASE collation only handles ASCII.
+        return normalize("NFC", self.name.casefold())
+
 
 class CatalogEntry(NamedDetails):
     id: int
+
+
+class ExpenseItemDetails(NamedDetails):
+    model_config = ConfigDict(extra="forbid")
+
+    category_id: int = Field(strict=True, gt=0, le=2**63 - 1)
+
+
+class ExpenseItem(ExpenseItemDetails):
+    id: int
+    category_name: str
 
 
 class WalletDetails(NamedDetails):
@@ -126,7 +149,7 @@ def load_auth_settings():
 
 @contextmanager
 def catalog_transaction():
-    # Serialize catalog and wallet writes before checking which codes are in use.
+    # Lock before reading related records so they cannot change during a write.
     with db.begin() as conn:
         conn.exec_driver_sql("BEGIN IMMEDIATE")
         yield conn
@@ -180,6 +203,16 @@ async def lifespan(app):
                 UNIQUE (owner, kind, name_key)
             )
         """))
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS expense_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                category_id INTEGER NOT NULL REFERENCES catalog_entries(id),
+                kind TEXT NOT NULL CHECK (kind IN ('products', 'services')),
+                name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 80),
+                name_key TEXT NOT NULL,
+                UNIQUE (category_id, kind, name_key)
+            )
+        """))
         version = conn.execute(text("SELECT schema_version FROM app_metadata WHERE id = 1")).scalar_one_or_none()
         if version is None or version < 4:
             conn.execute(text("""
@@ -188,7 +221,7 @@ async def lifespan(app):
                 ON CONFLICT (owner, code) DO NOTHING
             """))
         conn.execute(text("""
-            INSERT INTO app_metadata (id, schema_version) VALUES (1, 5)
+            INSERT INTO app_metadata (id, schema_version) VALUES (1, 6)
             ON CONFLICT(id) DO UPDATE SET schema_version = max(schema_version, excluded.schema_version)
         """))
     try:
@@ -216,8 +249,7 @@ async def validation_error(request, error):
     if request.url.path == "/api/auth/login":
         return JSONResponse({"detail": "Invalid login request"}, status_code=422, headers=AUTH_HEADERS)
     response = await request_validation_exception_handler(request, error)
-    if request.url.path.startswith(("/api/wallets", "/api/currencies", "/api/expense-categories", "/api/income-sources")):
-        response.headers.update(AUTH_HEADERS)
+    response.headers.update(AUTH_HEADERS)
     return response
 
 
@@ -468,9 +500,8 @@ def register_catalog(kind: str):
     collection = f"/api/{kind}"
     item = collection + "/{entry_id}"
 
-    def entry_params(owner, name):
-        # SQLite's built-in NOCASE collation only handles ASCII.
-        return {"owner": owner, "kind": kind, "name": name, "name_key": normalize("NFC", name.casefold())}
+    def entry_params(owner, body):
+        return {"owner": owner, "kind": kind, "name": body.name, "name_key": body.name_key}
 
     @app.get(collection, response_model=list[CatalogEntry])
     def list_entries(response: Response, username: str = Depends(authenticated_user)):
@@ -489,7 +520,7 @@ def register_catalog(kind: str):
                 VALUES (:owner, :kind, :name, :name_key)
                 ON CONFLICT (owner, kind, name_key) DO NOTHING
                 RETURNING id, name
-            """), entry_params(username, body.name)).mappings().one_or_none()
+            """), entry_params(username, body)).mappings().one_or_none()
             if entry is None:
                 raise auth_error(409, "Name already exists")
             return entry
@@ -499,7 +530,7 @@ def register_catalog(kind: str):
         entry_id: ResourceId, body: NamedDetails, response: Response, username: str = Depends(authenticated_user),
     ):
         response.headers.update(AUTH_HEADERS)
-        params = {**entry_params(username, body.name), "id": entry_id}
+        params = {**entry_params(username, body), "id": entry_id}
         with db.begin() as conn:
             entry = conn.execute(text("""
                 UPDATE OR IGNORE catalog_entries SET name = :name, name_key = :name_key
@@ -517,14 +548,94 @@ def register_catalog(kind: str):
 
     @app.delete(item, status_code=204, dependencies=[Depends(require_browser_request)])
     def delete_entry(entry_id: ResourceId, username: str = Depends(authenticated_user)):
+        try:
+            with db.begin() as conn:
+                result = conn.execute(text("""
+                    DELETE FROM catalog_entries WHERE id = :id AND owner = :owner AND kind = :kind
+                """), {"id": entry_id, "owner": username, "kind": kind})
+                if result.rowcount == 0:
+                    raise auth_error(404, "Entry not found")
+        except IntegrityError as error:
+            if error.orig.sqlite_errorcode == SQLITE_CONSTRAINT_FOREIGNKEY:
+                raise auth_error(409, "Category in use") from error
+            raise
+        return Response(status_code=204, headers=AUTH_HEADERS)
+
+
+def register_expense_items(kind: str):
+    collection = f"/api/{kind}"
+    item = collection + "/{item_id}"
+
+    @app.get(collection, response_model=list[ExpenseItem])
+    def list_items(response: Response, username: str = Depends(authenticated_user)):
+        response.headers.update(AUTH_HEADERS)
+        with db.connect() as conn:
+            return conn.execute(text("""
+                SELECT i.id, i.name, i.category_id, c.name AS category_name
+                FROM expense_items i JOIN catalog_entries c ON c.id = i.category_id
+                WHERE c.owner = :owner AND c.kind = 'expense-categories' AND i.kind = :kind
+                ORDER BY i.id
+            """), {"owner": username, "kind": kind}).mappings().all()
+
+    def save_item(username, body, item_id=None):
+        params = {**body.model_dump(), "name_key": body.name_key, "kind": kind, "owner": username, "id": item_id}
+        with catalog_transaction() as conn:
+            if item_id is not None:
+                existing = conn.execute(text("""
+                    SELECT 1 FROM expense_items i JOIN catalog_entries c ON c.id = i.category_id
+                    WHERE i.id = :id AND i.kind = :kind AND c.owner = :owner AND c.kind = 'expense-categories'
+                """), params).scalar_one_or_none()
+                if existing is None:
+                    raise auth_error(404, "Item not found")
+            category = conn.execute(text("""
+                SELECT name FROM catalog_entries
+                WHERE id = :category_id AND owner = :owner AND kind = 'expense-categories'
+            """), params).scalar_one_or_none()
+            if category is None:
+                raise auth_error(409, "Category unavailable")
+
+            if item_id is None:
+                saved_id = conn.execute(text("""
+                    INSERT INTO expense_items (kind, category_id, name, name_key)
+                    VALUES (:kind, :category_id, :name, :name_key)
+                    ON CONFLICT (category_id, kind, name_key) DO NOTHING RETURNING id
+                """), params).scalar_one_or_none()
+            else:
+                saved_id = conn.execute(text("""
+                    UPDATE OR IGNORE expense_items
+                    SET category_id = :category_id, name = :name, name_key = :name_key
+                    WHERE id = :id AND kind = :kind RETURNING id
+                """), params).scalar_one_or_none()
+            if saved_id is None:
+                raise auth_error(409, "Name already exists")
+            return {**body.model_dump(), "id": saved_id, "category_name": category}
+
+    @app.post(collection, response_model=ExpenseItem, status_code=201, dependencies=[Depends(require_browser_request)])
+    def create_item(body: ExpenseItemDetails, response: Response, username: str = Depends(authenticated_user)):
+        response.headers.update(AUTH_HEADERS)
+        return save_item(username, body)
+
+    @app.put(item, response_model=ExpenseItem, dependencies=[Depends(require_browser_request)])
+    def update_item(
+        item_id: ResourceId, body: ExpenseItemDetails, response: Response, username: str = Depends(authenticated_user),
+    ):
+        response.headers.update(AUTH_HEADERS)
+        return save_item(username, body, item_id)
+
+    @app.delete(item, status_code=204, dependencies=[Depends(require_browser_request)])
+    def delete_item(item_id: ResourceId, username: str = Depends(authenticated_user)):
         with db.begin() as conn:
             result = conn.execute(text("""
-                DELETE FROM catalog_entries WHERE id = :id AND owner = :owner AND kind = :kind
-            """), {"id": entry_id, "owner": username, "kind": kind})
+                DELETE FROM expense_items WHERE id = :id AND kind = :kind AND category_id IN (
+                    SELECT id FROM catalog_entries WHERE owner = :owner AND kind = 'expense-categories'
+                )
+            """), {"id": item_id, "owner": username, "kind": kind})
             if result.rowcount == 0:
-                raise auth_error(404, "Entry not found")
+                raise auth_error(404, "Item not found")
         return Response(status_code=204, headers=AUTH_HEADERS)
 
 
 register_catalog("expense-categories")
 register_catalog("income-sources")
+register_expense_items("products")
+register_expense_items("services")

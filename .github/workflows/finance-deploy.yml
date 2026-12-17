@@ -48,7 +48,7 @@ jobs:
           FINANCE_DB_PATH="$RUNNER_TEMP/test.sqlite3" "$python" -m uvicorn main:app --app-dir starter/backend --host 127.0.0.1 --port 8000 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
-          curl --fail --silent --show-error --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/api/health | "$python" -c 'import json,sys; x=json.load(sys.stdin); assert x["status"]=="ok" and x["database"]=="sqlite" and x["schema_version"]==5'
+          curl --fail --silent --show-error --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/api/health | "$python" -c 'import json,sys; x=json.load(sys.stdin); assert x["status"]=="ok" and x["database"]=="sqlite" and x["schema_version"]==6'
           FINANCE_CI_PASSWORD="$ci_password" "$python" - <<'PY'
           import json
           import os
@@ -163,6 +163,48 @@ jobs:
               entries[catalog] = entry["id"]
               assert request("POST", catalog, wallet_headers, duplicate)[0] == 409
 
+          category = entries["expense-categories"]
+          category_path = f"expense-categories/{category}"
+          status, _, body = request("POST", "expense-categories", wallet_headers, json.dumps({"name": "Дом"}))
+          assert status == 201
+          second_category = json.loads(body)["id"]
+          items = {}
+          item_body = json.dumps({"name": "  Доставка  ", "category_id": category})
+          for kind in ("products", "services"):
+              assert request("GET", kind)[0] == 401
+              assert request("POST", kind, json_headers, item_body)[0] == 401
+              assert request("POST", kind, session_headers, item_body)[0] == 403
+              assert request("POST", kind, wallet_headers, payload)[0] == 422
+              invalid = json.dumps({"name": "Доставка", "category_id": entries["income-sources"]})
+              status, _, body = request("POST", kind, wallet_headers, invalid)
+              assert status == 409 and json.loads(body)["detail"] == "Category unavailable"
+              status, _, body = request("POST", kind, wallet_headers, item_body)
+              assert status == 201
+              created = json.loads(body)
+              items[kind] = created["id"]
+              assert created == {"id": created["id"], "name": "Доставка", "category_id": category, "category_name": "Аренда"}
+              duplicate_item = json.dumps({"name": "доставка", "category_id": category})
+              assert request("POST", kind, wallet_headers, duplicate_item)[0] == 409
+
+          assert request("PUT", category_path, wallet_headers, json.dumps({"name": "Жильё"}))[0] == 200
+          for kind, item_id in items.items():
+              assert request("DELETE", category_path, wallet_headers)[0] == 409
+              status, headers, body = request("GET", kind, session_headers)
+              assert status == 200 and headers["Cache-Control"] == "no-store"
+              assert json.loads(body) == [{"id": item_id, "name": "Доставка", "category_id": category, "category_name": "Жильё"}]
+              path = f"{kind}/{item_id}"
+              other = "products" if kind == "services" else "services"
+              assert request("DELETE", f"{other}/{item_id}", wallet_headers)[0] == 404
+              update_item = {"name": "Экспресс", "category_id": second_category}
+              assert request("PUT", path, session_headers, item_body)[0] == 403
+              status, _, body = request("PUT", path, wallet_headers, json.dumps(update_item))
+              assert status == 200 and json.loads(body) == {"id": item_id, **update_item, "category_name": "Дом"}
+              assert request("DELETE", path, session_headers)[0] == 403
+              assert request("DELETE", path, wallet_headers)[0] == 204
+              assert request("PUT", path, wallet_headers, item_body)[0] == 404
+              assert request("DELETE", path, wallet_headers)[0] == 404
+          assert request("DELETE", f"expense-categories/{second_category}", wallet_headers)[0] == 204
+
           for catalog, entry_id in entries.items():
               path = f"{catalog}/{entry_id}"
               other = "income-sources" if catalog == "expense-categories" else "expense-categories"
@@ -182,7 +224,7 @@ jobs:
           assert request("POST", "auth/logout", {**session_headers, "X-Finance-Request": "1"})[0] == 204
           assert request("GET", "auth/session", session_headers)[0] == 401
           connection.close()
-          print("JWT login, wallets, currencies, expense categories, income sources and logout passed")
+          print("JWT login, wallets, currencies, expense categories, income sources, products, services and logout passed")
           PY
           printf '%s\n' "$GITHUB_SHA" > "$RUNNER_TEMP/finance-build/revision"
           tar -czf "$RUNNER_TEMP/finance-starter.tar.gz" -C "$RUNNER_TEMP/finance-build" web backend wheels revision
