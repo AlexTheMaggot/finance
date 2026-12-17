@@ -182,12 +182,14 @@ function Dashboard({ username, onSignedOut }) {
   }, []);
 
   return (
-    <>
-      {home ? (
-        <Home username={username} onSignedOut={onSignedOut} />
-      ) : (
-        <Settings page={page} requestHeaders={authHeader} onSessionExpired={onSignedOut} />
-      )}
+    <div className="dashboard-layout">
+      <main className="dashboard" key={page}>
+        {home ? (
+          <Home username={username} onSignedOut={onSignedOut} />
+        ) : (
+          <Settings page={page} requestHeaders={authHeader} onSessionExpired={onSignedOut} />
+        )}
+      </main>
       <nav className="mobile-menu" aria-label="Меню приложения">
         <ul>
           <li><a href="#home" aria-current={home ? 'page' : undefined}>Главная</a></li>
@@ -196,7 +198,7 @@ function Dashboard({ username, onSignedOut }) {
           <li><a href="#settings" aria-current={!home ? 'page' : undefined}>Настройки</a></li>
         </ul>
       </nav>
-    </>
+    </div>
   );
 }
 
@@ -263,12 +265,15 @@ function App() {
     setSession({ username });
   }, []);
 
+  if (session.username) {
+    return <Dashboard username={session.username} onSignedOut={updateSession} />;
+  }
+
   return (
-    <main className={session.username ? 'dashboard' : undefined}>
-      {!session.username && <AppTitle />}
+    <main>
+      <AppTitle />
       {session.checking && <p role="status">Проверяю сеанс…</p>}
-      {session.username && <Dashboard username={session.username} onSignedOut={updateSession} />}
-      {!session.checking && !session.username && (
+      {!session.checking && (
         <>
           {session.message && <p role="status">{session.message}</p>}
           <LoginForm offline={session.offline} onSignedIn={updateSession} />
