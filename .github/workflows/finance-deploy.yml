@@ -26,7 +26,7 @@ jobs:
           cache-dependency-path: starter/frontend/package-lock.json
       - run: npm ci && npm run build
         working-directory: starter/frontend
-      - name: Test login, wallets and currencies, then package the backend
+      - name: Test login and Finance settings, then package the backend
         shell: bash
         run: |
           set -euo pipefail
@@ -48,7 +48,7 @@ jobs:
           FINANCE_DB_PATH="$RUNNER_TEMP/test.sqlite3" "$python" -m uvicorn main:app --app-dir starter/backend --host 127.0.0.1 --port 8000 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true' EXIT
-          curl --fail --silent --show-error --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/api/health | "$python" -c 'import json,sys; x=json.load(sys.stdin); assert x["status"]=="ok" and x["database"]=="sqlite" and x["schema_version"]==4'
+          curl --fail --silent --show-error --retry 12 --retry-connrefused --retry-delay 1 http://127.0.0.1:8000/api/health | "$python" -c 'import json,sys; x=json.load(sys.stdin); assert x["status"]=="ok" and x["database"]=="sqlite" and x["schema_version"]==5'
           FINANCE_CI_PASSWORD="$ci_password" "$python" - <<'PY'
           import json
           import os
@@ -143,11 +143,46 @@ jobs:
           assert request("DELETE", currency_path, wallet_headers)[0] == 404
           assert request("POST", "wallets", wallet_headers, selected)[0] == 409
 
+          # The same name may be used independently in each list.
+          catalogs = ("expense-categories", "income-sources")
+          entries = {}
+          payload = json.dumps({"name": "  Аренда  "})
+          duplicate = json.dumps({"name": "аренда"})
+          for catalog in catalogs:
+              assert request("GET", catalog)[0] == 401
+              assert request("POST", catalog, json_headers, payload)[0] == 401
+              assert request("POST", catalog, session_headers, payload)[0] == 403
+              status, headers, body = request("GET", catalog, session_headers)
+              assert status == 200 and headers["Cache-Control"] == "no-store" and json.loads(body) == []
+              for invalid in ("  ", "x" * 81):
+                  assert request("POST", catalog, wallet_headers, json.dumps({"name": invalid}))[0] == 422
+              status, _, body = request("POST", catalog, wallet_headers, payload)
+              assert status == 201
+              entry = json.loads(body)
+              assert entry == {"id": entry["id"], "name": "Аренда"}
+              entries[catalog] = entry["id"]
+              assert request("POST", catalog, wallet_headers, duplicate)[0] == 409
+
+          for catalog, entry_id in entries.items():
+              path = f"{catalog}/{entry_id}"
+              other = "income-sources" if catalog == "expense-categories" else "expense-categories"
+              assert request("DELETE", f"{other}/{entry_id}", wallet_headers)[0] == 404
+              renamed = json.dumps({"name": "Офис"})
+              assert request("PUT", path, session_headers, renamed)[0] == 403
+              status, _, body = request("PUT", path, wallet_headers, renamed)
+              assert status == 200 and json.loads(body) == {"id": entry_id, "name": "Офис"}
+              status, _, body = request("GET", catalog, session_headers)
+              assert status == 200 and json.loads(body) == [{"id": entry_id, "name": "Офис"}]
+              assert request("DELETE", path, session_headers)[0] == 403
+              assert request("DELETE", path, wallet_headers)[0] == 204
+              assert request("PUT", path, wallet_headers, payload)[0] == 404
+              assert request("DELETE", path, wallet_headers)[0] == 404
+
           assert request("POST", "auth/logout", session_headers)[0] == 403
           assert request("POST", "auth/logout", {**session_headers, "X-Finance-Request": "1"})[0] == 204
           assert request("GET", "auth/session", session_headers)[0] == 401
           connection.close()
-          print("JWT login, wallets, currencies and logout passed")
+          print("JWT login, wallets, currencies, expense categories, income sources and logout passed")
           PY
           printf '%s\n' "$GITHUB_SHA" > "$RUNNER_TEMP/finance-build/revision"
           tar -czf "$RUNNER_TEMP/finance-starter.tar.gz" -C "$RUNNER_TEMP/finance-build" web backend wheels revision

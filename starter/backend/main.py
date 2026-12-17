@@ -6,6 +6,7 @@ from pathlib import Path
 from secrets import token_urlsafe
 from time import time
 from typing import Annotated
+from unicodedata import normalize
 
 import jwt
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
@@ -48,10 +49,17 @@ class LoginBody(BaseModel):
     password: str = Field(min_length=1, max_length=256)
 
 
-class WalletDetails(BaseModel):
+class NamedDetails(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     name: str = Field(min_length=1, max_length=80, pattern=r"^[^\x00\r\n]+$")
+
+
+class CatalogEntry(NamedDetails):
+    id: int
+
+
+class WalletDetails(NamedDetails):
     currency: str = Field(pattern=CURRENCY_CODE_PATTERN)
 
     @field_validator("currency")
@@ -162,6 +170,16 @@ async def lifespan(app):
                 UNIQUE (owner, code)
             )
         """))
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS catalog_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('expense-categories', 'income-sources')),
+                name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 80),
+                name_key TEXT NOT NULL,
+                UNIQUE (owner, kind, name_key)
+            )
+        """))
         version = conn.execute(text("SELECT schema_version FROM app_metadata WHERE id = 1")).scalar_one_or_none()
         if version is None or version < 4:
             conn.execute(text("""
@@ -170,7 +188,7 @@ async def lifespan(app):
                 ON CONFLICT (owner, code) DO NOTHING
             """))
         conn.execute(text("""
-            INSERT INTO app_metadata (id, schema_version) VALUES (1, 4)
+            INSERT INTO app_metadata (id, schema_version) VALUES (1, 5)
             ON CONFLICT(id) DO UPDATE SET schema_version = max(schema_version, excluded.schema_version)
         """))
     try:
@@ -198,7 +216,7 @@ async def validation_error(request, error):
     if request.url.path == "/api/auth/login":
         return JSONResponse({"detail": "Invalid login request"}, status_code=422, headers=AUTH_HEADERS)
     response = await request_validation_exception_handler(request, error)
-    if request.url.path.startswith(("/api/wallets", "/api/currencies")):
+    if request.url.path.startswith(("/api/wallets", "/api/currencies", "/api/expense-categories", "/api/income-sources")):
         response.headers.update(AUTH_HEADERS)
     return response
 
@@ -444,3 +462,69 @@ def delete_currency(currency_id: ResourceId, username: str = Depends(authenticat
             raise auth_error(409, "Currency is in use")
         conn.execute(text("DELETE FROM currencies WHERE id = :id AND owner = :owner"), params)
     return Response(status_code=204, headers=AUTH_HEADERS)
+
+
+def register_catalog(kind: str):
+    collection = f"/api/{kind}"
+    item = collection + "/{entry_id}"
+
+    def entry_params(owner, name):
+        # SQLite's built-in NOCASE collation only handles ASCII.
+        return {"owner": owner, "kind": kind, "name": name, "name_key": normalize("NFC", name.casefold())}
+
+    @app.get(collection, response_model=list[CatalogEntry])
+    def list_entries(response: Response, username: str = Depends(authenticated_user)):
+        response.headers.update(AUTH_HEADERS)
+        with db.connect() as conn:
+            return conn.execute(text("""
+                SELECT id, name FROM catalog_entries WHERE owner = :owner AND kind = :kind ORDER BY id
+            """), {"owner": username, "kind": kind}).mappings().all()
+
+    @app.post(collection, response_model=CatalogEntry, status_code=201, dependencies=[Depends(require_browser_request)])
+    def create_entry(body: NamedDetails, response: Response, username: str = Depends(authenticated_user)):
+        response.headers.update(AUTH_HEADERS)
+        with db.begin() as conn:
+            entry = conn.execute(text("""
+                INSERT INTO catalog_entries (owner, kind, name, name_key)
+                VALUES (:owner, :kind, :name, :name_key)
+                ON CONFLICT (owner, kind, name_key) DO NOTHING
+                RETURNING id, name
+            """), entry_params(username, body.name)).mappings().one_or_none()
+            if entry is None:
+                raise auth_error(409, "Name already exists")
+            return entry
+
+    @app.put(item, response_model=CatalogEntry, dependencies=[Depends(require_browser_request)])
+    def update_entry(
+        entry_id: ResourceId, body: NamedDetails, response: Response, username: str = Depends(authenticated_user),
+    ):
+        response.headers.update(AUTH_HEADERS)
+        params = {**entry_params(username, body.name), "id": entry_id}
+        with db.begin() as conn:
+            entry = conn.execute(text("""
+                UPDATE OR IGNORE catalog_entries SET name = :name, name_key = :name_key
+                WHERE id = :id AND owner = :owner AND kind = :kind
+                RETURNING id, name
+            """), params).mappings().one_or_none()
+            if entry is None:
+                exists = conn.execute(text("""
+                    SELECT 1 FROM catalog_entries WHERE id = :id AND owner = :owner AND kind = :kind
+                """), params).scalar_one_or_none()
+                if exists is None:
+                    raise auth_error(404, "Entry not found")
+                raise auth_error(409, "Name already exists")
+            return entry
+
+    @app.delete(item, status_code=204, dependencies=[Depends(require_browser_request)])
+    def delete_entry(entry_id: ResourceId, username: str = Depends(authenticated_user)):
+        with db.begin() as conn:
+            result = conn.execute(text("""
+                DELETE FROM catalog_entries WHERE id = :id AND owner = :owner AND kind = :kind
+            """), {"id": entry_id, "owner": username, "kind": kind})
+            if result.rowcount == 0:
+                raise auth_error(404, "Entry not found")
+        return Response(status_code=204, headers=AUTH_HEADERS)
+
+
+register_catalog("expense-categories")
+register_catalog("income-sources")

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { AppUpdate } from './app-update.jsx';
-import { Settings } from './settings.jsx';
+import { isSettingsPage, Settings } from './settings.jsx';
 import { Wallets } from './wallets.jsx';
 import './style.css';
 
@@ -165,7 +165,7 @@ function Home({ username, onSignedOut }) {
 
 function currentPage() {
   const hash = window.location.hash.slice(1);
-  return ['settings', 'settings/wallets', 'settings/currencies'].includes(hash) ? hash : 'home';
+  return isSettingsPage(hash) ? hash : 'home';
 }
 
 function Dashboard({ username, onSignedOut }) {
